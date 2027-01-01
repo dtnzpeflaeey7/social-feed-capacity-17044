@@ -1,0 +1,732 @@
+diff --git a/workspace/feedsvc/cache_layer.py b/workspace/feedsvc/cache_layer.py
+index e73e60f..1b7d612 100644
+--- a/workspace/feedsvc/cache_layer.py
++++ b/workspace/feedsvc/cache_layer.py
+@@ -1,13 +1,16 @@
+-"""Feed/post caching.
++"""Feed/post caching: viewer-scoped versioned keys, jittered TTL and
++singleflight coalescing.
+ 
+-Baseline behaviour (seeded bottlenecks): cache keys do not include the
+-viewer or any visibility scope, every entry shares one unjittered TTL so
+-hot entries expire in lock-step, there is no singleflight coalescing so a
+-cold hot post stampedes the origin, and invalidation deletes a key shape
+-that is never written, leaving stale entries to expire on their own.
++Keys include the viewer (so a followers-only post cached for a follower can
++never be served to a non-follower) and a generation/version that mutations
++bump (so edits, deletes, blocks and new posts are fresh on the next read).
++TTL is jittered per key to avoid lock-step expiry of hot entries, and a
++per-key flight lock plus a Redis set-if-absent lock coalesce concurrent
++cold misses into one origin load.
+ """
+ from __future__ import annotations
+ 
++import hashlib
+ import threading
+ import time
+ 
+@@ -17,19 +20,33 @@ class FeedCache:
+         self.cache = cache
+         self.config = config
+         self._lock = threading.Lock()
++        self._flights: dict[str, threading.Lock] = {}
+         self.origin_loads = 0
+         self.hits = 0
+         self.misses = 0
+ 
+     def ttl_for(self, key: str) -> float:
+-        return float(self.config.cache_ttl_seconds)
++        digest = hashlib.sha256(key.encode("utf-8")).digest()
++        jitter = (digest[0] % 41 - 20) / 100.0  # -20% .. +20%
++        return float(self.config.cache_ttl_seconds) * (1.0 + jitter)
++
++    def _generation(self, name: str) -> int:
++        value = self.cache.get(f"meta:{name}")
++        return int(value) if value is not None else 0
+ 
+     def post_key(self, viewer_id: int, post_id: int) -> str:
+-        return f"post:{post_id}"
++        return (f"post:{post_id}:viewer:{viewer_id}"
++                f":g{self._generation('post_generation')}")
+ 
+     def feed_key(self, viewer_id: int, limit: int,
+                  cursor: str | None) -> str:
+-        return f"feed:{limit}:{cursor or 'first'}"
++        return (f"feed:viewer:{viewer_id}:limit:{limit}"
++                f":cursor:{cursor or 'first'}"
++                f":v{self._generation('feed_version')}")
++
++    def _flight_lock(self, key: str) -> threading.Lock:
++        with self._lock:
++            return self._flights.setdefault(key, threading.Lock())
+ 
+     def _load(self, loader):
+         with self._lock:
+@@ -38,8 +55,7 @@ class FeedCache:
+             time.sleep(self.config.origin_delay_ms / 1000.0)
+         return loader()
+ 
+-    def get_post(self, viewer_id: int, post_id: int, loader):
+-        key = self.post_key(viewer_id, post_id)
++    def _get_or_load(self, key: str, loader):
+         cached = self.cache.get(key)
+         if cached is not None:
+             with self._lock:
+@@ -47,33 +63,44 @@ class FeedCache:
+             return cached
+         with self._lock:
+             self.misses += 1
+-        value = self._load(loader)
+-        if value is not None:
+-            self.cache.set(key, value, ttl=self.ttl_for(key))
+-        return value
++        with self._flight_lock(key):
++            cached = self.cache.get(key)
++            if cached is not None:
++                with self._lock:
++                    self.hits += 1
++                return cached
++            lock_key = f"lock:{key}"
++            acquired = self.cache.set_nx(lock_key, 1, ttl=5.0)
++            if not acquired:
++                for _ in range(100):
++                    time.sleep(0.01)
++                    cached = self.cache.get(key)
++                    if cached is not None:
++                        return cached
++            try:
++                value = self._load(loader)
++            finally:
++                if acquired:
++                    self.cache.delete(lock_key)
++            if value is not None:
++                self.cache.set(key, value, ttl=self.ttl_for(key))
++            return value
++
++    def get_post(self, viewer_id: int, post_id: int, loader):
++        return self._get_or_load(self.post_key(viewer_id, post_id), loader)
+ 
+     def get_feed(self, viewer_id: int, limit: int, cursor, loader):
+-        key = self.feed_key(viewer_id, limit, cursor)
+-        cached = self.cache.get(key)
+-        if cached is not None:
+-            with self._lock:
+-                self.hits += 1
+-            return cached
+-        with self._lock:
+-            self.misses += 1
+-        value = self._load(loader)
+-        if value is not None:
+-            self.cache.set(key, value, ttl=self.ttl_for(key))
+-        return value
++        return self._get_or_load(self.feed_key(viewer_id, limit, cursor),
++                                 loader)
+ 
+     def invalidate_post(self, post_id: int) -> None:
+-        self.cache.delete(f"post:{post_id}:v1")
++        self.cache.delete_prefix(f"post:{post_id}:")
+ 
+     def invalidate_all_posts(self) -> None:
+-        return None
++        self.cache.incr("meta:post_generation")
+ 
+     def bump_feed_version(self) -> None:
+-        return None
++        self.cache.incr("meta:feed_version")
+ 
+     def stats(self) -> dict:
+         with self._lock:
+diff --git a/workspace/feedsvc/counters.py b/workspace/feedsvc/counters.py
+index db49fae..52a63b2 100644
+--- a/workspace/feedsvc/counters.py
++++ b/workspace/feedsvc/counters.py
+@@ -1,15 +1,20 @@
+-"""Like/comment counters.
++"""Like/comment counters: buffered deltas with idempotent reconciliation.
+ 
+-Baseline behaviour (seeded bottleneck): every like/comment synchronously
+-updates the denormalised counter on the post row, so a viral post becomes a
+-hot-row lock contention point.  Client event ids are ignored, so a retried
+-request double-counts, and there is no reconciliation pass to repair drift
+-between the denormalised counters and the detail rows.
++Writes record the detail row, deduplicate on the client event id, and
++buffer the counter delta in a Redis hash instead of updating the hot post
++row.  Reads overlay pending deltas, and the flush worker reconciles each
++touched post's denormalised counters to the detail-row counts -- an
++absolute assignment, so replaying a flush (same flush id or not) cannot
++double-count.
+ """
+ from __future__ import annotations
+ 
+ import threading
+ 
++PENDING_KEY = "counter:pending"
++EVENTS_KEY = "counter:events"
++FLUSHES_KEY = "counter:flushes"
++
+ 
+ class CounterService:
+     def __init__(self, store, cache, config):
+@@ -19,42 +24,89 @@ class CounterService:
+         self._lock = threading.Lock()
+         self.flush_count = 0
+ 
++    def _claim_event(self, event_id: str | None) -> bool:
++        if not event_id:
++            return True
++        return self.cache.sadd(EVENTS_KEY, str(event_id))
++
++    def _displayed(self, post_id: int) -> tuple[int, int]:
++        post = self.store.get_post(post_id)
++        overlay = self.pending_overlay([post_id]).get(post_id, {})
++        if post is None:
++            return overlay.get("likes", 0), overlay.get("comments", 0)
++        return (post.like_count + overlay.get("likes", 0),
++                post.comment_count + overlay.get("comments", 0))
++
+     def record_like(self, user_id: int, post_id: int,
+                     event_id: str | None = None) -> dict:
++        if not self._claim_event(event_id):
++            likes, _comments = self._displayed(post_id)
++            return {"post_id": post_id, "inserted": False,
++                    "duplicate": True, "like_count": likes,
++                    "event_id": event_id}
+         inserted = self.store.add_like_detail(post_id, user_id)
+-        self.store.increment_post_counter(post_id, like_delta=1)
+-        post = self.store.get_post(post_id)
++        if inserted:
++            self.cache.hincrby(PENDING_KEY, f"{post_id}:likes", 1)
++        likes, _comments = self._displayed(post_id)
+         return {"post_id": post_id, "inserted": inserted,
+-                "like_count": post.like_count if post else 0,
+-                "event_id": event_id}
++                "like_count": likes, "event_id": event_id}
+ 
+     def record_unlike(self, user_id: int, post_id: int,
+                       event_id: str | None = None) -> dict:
++        if not self._claim_event(event_id):
++            likes, _comments = self._displayed(post_id)
++            return {"post_id": post_id, "removed": False,
++                    "duplicate": True, "like_count": likes,
++                    "event_id": event_id}
+         removed = self.store.remove_like_detail(post_id, user_id)
+-        self.store.increment_post_counter(post_id, like_delta=-1)
+-        post = self.store.get_post(post_id)
++        if removed:
++            self.cache.hincrby(PENDING_KEY, f"{post_id}:likes", -1)
++        likes, _comments = self._displayed(post_id)
+         return {"post_id": post_id, "removed": removed,
+-                "like_count": post.like_count if post else 0,
+-                "event_id": event_id}
++                "like_count": likes, "event_id": event_id}
+ 
+     def record_comment(self, user_id: int, post_id: int, text: str,
+                        event_id: str | None = None) -> dict:
++        if not self._claim_event(event_id):
++            _likes, comments = self._displayed(post_id)
++            return {"post_id": post_id, "comment_id": None,
++                    "duplicate": True, "comment_count": comments,
++                    "event_id": event_id}
+         comment = self.store.add_comment_detail(
+             post_id, user_id, text, event_id or "")
+-        self.store.increment_post_counter(post_id, comment_delta=1)
+-        post = self.store.get_post(post_id)
++        self.cache.hincrby(PENDING_KEY, f"{post_id}:comments", 1)
++        _likes, comments = self._displayed(post_id)
+         return {"post_id": post_id, "comment_id": comment.id,
+-                "comment_count": post.comment_count if post else 0,
+-                "event_id": event_id}
++                "comment_count": comments, "event_id": event_id}
+ 
+     def pending_overlay(self, post_ids: list[int]) -> dict:
+-        return {}
++        wanted = {int(pid) for pid in post_ids}
++        overlay: dict[int, dict] = {}
++        for field, value in self.cache.hgetall(PENDING_KEY).items():
++            post_s, _, kind = field.partition(":")
++            post_id = int(post_s)
++            if post_id in wanted:
++                overlay.setdefault(post_id, {})[kind] = int(value)
++        return overlay
+ 
+     def flush(self, flush_id: str | None = None) -> dict:
+         with self._lock:
+             self.flush_count += 1
+-        return {"flushed_posts": 0, "flush_id": flush_id,
+-                "reconciled": 0}
++            if flush_id and self.cache.sismember(FLUSHES_KEY, str(flush_id)):
++                return {"flushed_posts": 0, "flush_id": flush_id,
++                        "reconciled": 0, "duplicate": True}
++            pending = self.cache.hgetall(PENDING_KEY)
++            post_ids = sorted({int(field.partition(":")[0])
++                               for field in pending})
++            for post_id in post_ids:
++                likes, comments = self.store.detail_counts(post_id)
++                self.store.set_post_counters(post_id, likes, comments)
++            if pending:
++                self.cache.hdel(PENDING_KEY, *pending.keys())
++            if flush_id:
++                self.cache.sadd(FLUSHES_KEY, str(flush_id))
++            return {"flushed_posts": len(post_ids), "flush_id": flush_id,
++                    "reconciled": len(post_ids)}
+ 
+     def reconcile(self, post_id: int) -> dict:
+         post = self.store.get_post(post_id)
+diff --git a/workspace/feedsvc/db.py b/workspace/feedsvc/db.py
+index e470d46..168be4c 100644
+--- a/workspace/feedsvc/db.py
++++ b/workspace/feedsvc/db.py
+@@ -326,6 +326,59 @@ class MemoryStore:
+                 post.like_count += int(like_delta)
+                 post.comment_count += int(comment_delta)
+ 
++
++    def batch_users(self, user_ids) -> dict:
++        self.stats.bump_query()
++        with self._lock:
++            return {uid: copy.deepcopy(self.users[uid])
++                    for uid in user_ids if uid in self.users}
++
++    def batch_posts(self, post_ids) -> dict:
++        self.stats.bump_query()
++        with self._lock:
++            return {pid: copy.deepcopy(self.posts[pid])
++                    for pid in post_ids if pid in self.posts}
++
++    def fetch_feed_rows(self, viewer_id, cursor_key, limit) -> list:
++        """One joined keyset page: visibility/block/mute applied in-query."""
++        self.stats.bump_query()
++        with self._lock:
++            following = {b for (a, b) in self.follows if a == viewer_id}
++            blocked = {b for (a, b) in self.blocks if a == viewer_id}
++            blocking = {a for (a, b) in self.blocks if b == viewer_id}
++            muted = {b for (a, b) in self.mutes if a == viewer_id}
++            rows = []
++            posts = sorted(
++                (p for p in self.posts.values() if not p.deleted),
++                key=lambda p: (p.created_at, p.id), reverse=True)
++            for post in posts:
++                if cursor_key is not None and \
++                        (post.created_at, post.id) >= cursor_key:
++                    continue
++                if post.author_id != viewer_id:
++                    if post.author_id in blocked or post.author_id in blocking:
++                        continue
++                    if post.author_id in muted:
++                        continue
++                    if post.visibility == "private":
++                        continue
++                    if post.visibility == "followers" and \
++                            post.author_id not in following:
++                        continue
++                author = self.users.get(post.author_id)
++                rows.append({
++                    "post_id": post.id, "author_id": post.author_id,
++                    "author_handle": author.handle if author else "",
++                    "text": post.text, "visibility": post.visibility,
++                    "created_at": post.created_at,
++                    "like_count": post.like_count,
++                    "comment_count": post.comment_count,
++                    "version": post.version})
++                if len(rows) >= limit:
++                    break
++            self.stats.rows_returned += len(rows)
++            return rows
++
+     def ping(self) -> bool:
+         return True
+ 
+@@ -605,6 +658,59 @@ class PostgresStore:
+             "comment_count = comment_count + :cd WHERE id = :id",
+             ld=int(like_delta), cd=int(comment_delta), id=int(post_id))
+ 
++
++    def batch_users(self, user_ids) -> dict:
++        ids = [int(uid) for uid in user_ids]
++        if not ids:
++            return {}
++        placeholders = ", ".join(f":id{i}" for i in range(len(ids)))
++        params = {f"id{i}": uid for i, uid in enumerate(ids)}
++        rows = self._run(
++            "SELECT id, handle, display_name, created_at FROM users "
++            f"WHERE id IN ({placeholders})", **params)
++        return {row[0]: User(id=row[0], handle=row[1],
++                             display_name=row[2], created_at=row[3])
++                for row in rows}
++
++    def batch_posts(self, post_ids) -> dict:
++        ids = [int(pid) for pid in post_ids]
++        if not ids:
++            return {}
++        placeholders = ", ".join(f":id{i}" for i in range(len(ids)))
++        params = {f"id{i}": pid for i, pid in enumerate(ids)}
++        rows = self._run(
++            f"SELECT {self._POST_COLS} FROM posts "
++            f"WHERE id IN ({placeholders})", **params)
++        return {row[0]: self._row_to_post(row) for row in rows}
++
++    def fetch_feed_rows(self, viewer_id, cursor_key, limit) -> list:
++        """One joined keyset page backed by the composite feed indexes."""
++        cursor_created, cursor_id = cursor_key or (9223372036854775807,
++                                                   9223372036854775807)
++        rows = self._run(
++            "SELECT p.id, p.author_id, u.handle, p.text, p.visibility, "
++            "p.created_at, p.like_count, p.comment_count, p.version "
++            "FROM posts p JOIN users u ON u.id = p.author_id "
++            "WHERE NOT p.deleted "
++            "AND (p.created_at, p.id) < (:cursor_created, :cursor_id) "
++            "AND (p.author_id = :viewer OR ("
++            "  (p.visibility = 'public' OR (p.visibility = 'followers' AND "
++            "   EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = :viewer "
++            "           AND f.followee_id = p.author_id))) "
++            "  AND NOT EXISTS (SELECT 1 FROM blocks b WHERE "
++            "    (b.blocker_id = :viewer AND b.blocked_id = p.author_id) OR "
++            "    (b.blocker_id = p.author_id AND b.blocked_id = :viewer)) "
++            "  AND NOT EXISTS (SELECT 1 FROM mutes m WHERE "
++            "    m.muter_id = :viewer AND m.muted_id = p.author_id))) "
++            "ORDER BY p.created_at DESC, p.id DESC LIMIT :limit",
++            viewer=int(viewer_id), cursor_created=int(cursor_created),
++            cursor_id=int(cursor_id), limit=int(limit))
++        return [{"post_id": row[0], "author_id": row[1],
++                 "author_handle": row[2], "text": row[3],
++                 "visibility": row[4], "created_at": row[5],
++                 "like_count": row[6], "comment_count": row[7],
++                 "version": row[8]} for row in rows]
++
+     def ping(self) -> bool:
+         try:
+             self._run("SELECT 1")
+diff --git a/workspace/feedsvc/leaderboard.py b/workspace/feedsvc/leaderboard.py
+index 324a68c..b71bdd7 100644
+--- a/workspace/feedsvc/leaderboard.py
++++ b/workspace/feedsvc/leaderboard.py
+@@ -1,14 +1,17 @@
+-"""Trending leaderboard.
++"""Trending leaderboard: incremental Redis sorted set.
+ 
+-Baseline behaviour (seeded bottleneck): every leaderboard read recomputes
+-the ranking from scratch by scanning all posts and sorting in process, so
+-read cost grows linearly with corpus size and there is no incremental
+-structure to serve hot reads.
++Engagement events update the sorted set in O(log n); reads fetch the top
++slice and batch-load the posts/authors, so leaderboard cost is independent
++of corpus size.  A full rebuild happens only on seed or when the set is
++cold.
+ """
+ from __future__ import annotations
+ 
+ from feedsvc.models import engagement_score
+ 
++BOARD_KEY = "leaderboard:posts"
++PENDING_KEY = "counter:pending"
++
+ 
+ class LeaderboardService:
+     def __init__(self, store, cache, config):
+@@ -19,36 +22,51 @@ class LeaderboardService:
+ 
+     def rebuild(self) -> int:
+         self.rebuild_count += 1
+-        return 0
++        posts = self.store.list_posts()
++        self.cache.delete(BOARD_KEY)
++        for post in posts:
++            self.cache.zadd(BOARD_KEY, str(post.id),
++                            engagement_score(post.like_count,
++                                             post.comment_count))
++        return len(posts)
+ 
+     def record_post(self, post) -> None:
+-        return None
++        self.cache.zadd(BOARD_KEY, str(post.id),
++                        engagement_score(post.like_count, post.comment_count))
+ 
+     def record_like(self, post_id: int, delta: int = 1) -> None:
+-        return None
++        self.cache.zincrby(BOARD_KEY, str(post_id), float(delta))
+ 
+     def record_comment(self, post_id: int, delta: int = 1) -> None:
+-        return None
++        self.cache.zincrby(BOARD_KEY, str(post_id), float(2 * delta))
+ 
+     def top(self, limit: int | None = None) -> list[dict]:
+         size = limit or self.config.leaderboard_size
+-        posts = self.store.list_posts()
+-        ranked = sorted(
+-            posts,
+-            key=lambda p: (engagement_score(p.like_count, p.comment_count),
+-                           p.id),
+-            reverse=True)
++        if self.cache.zcard(BOARD_KEY) == 0:
++            self.rebuild()
++        ranked = self.cache.zrevrange(BOARD_KEY, 0, size * 2 - 1)
++        post_ids = [int(member) for member, _score in ranked]
++        posts = self.store.batch_posts(post_ids)
++        authors = self.store.batch_users(
++            sorted({post.author_id for post in posts.values()}))
++        pending = self.cache.hgetall(PENDING_KEY)
+         entries = []
+-        for rank, post in enumerate(ranked[:size], start=1):
+-            author = self.store.get_user(post.author_id)
++        for member, score in ranked:
++            post = posts.get(int(member))
++            if post is None or post.deleted:
++                continue
++            author = authors.get(post.author_id)
+             entries.append({
+-                "rank": rank,
++                "rank": len(entries) + 1,
+                 "post_id": post.id,
+                 "author_id": post.author_id,
+                 "author_handle": author.handle if author else "",
+-                "score": engagement_score(post.like_count,
+-                                          post.comment_count),
+-                "like_count": post.like_count,
+-                "comment_count": post.comment_count,
++                "score": int(score),
++                "like_count": post.like_count + int(
++                    pending.get(f"{post.id}:likes", 0)),
++                "comment_count": post.comment_count + int(
++                    pending.get(f"{post.id}:comments", 0)),
+             })
++            if len(entries) >= size:
++                break
+         return entries
+diff --git a/workspace/feedsvc/pagination.py b/workspace/feedsvc/pagination.py
+index 3a9fa14..f3f094a 100644
+--- a/workspace/feedsvc/pagination.py
++++ b/workspace/feedsvc/pagination.py
+@@ -1,39 +1,56 @@
+-"""Feed pagination.
++"""Feed pagination: keyset (cursor) paging over the total sort order.
+ 
+-Baseline behaviour: the cursor is a bare row offset.  Offset paging over a
+-live feed is unstable -- a post inserted at the head between two page
+-requests shifts every later row by one, so clients see duplicates and skip
+-posts -- and deep pages force the store to scan and discard all preceding
+-rows.  This is one of the seeded bottlenecks.
++The cursor encodes the ``(created_at, post_id)`` sort key of the last row
++of the previous page.  The next page asks for rows strictly below that
++key, so posts inserted at the head between requests cannot shift the
++window: no duplicates, no gaps, and deep pages cost the same as the first
++because the composite index seeks directly to the cursor position.
+ """
+ from __future__ import annotations
+ 
++import base64
++import binascii
++
+ from feedsvc.errors import ValidationError
+ 
++_PREFIX = "k1."
++
+ 
+ def make_cursor(position) -> str:
+-    """Encode the next-page position (baseline: a plain offset)."""
+-    return str(int(position))
++    """Encode a ``(created_at, post_id)`` sort key (or feed item)."""
++    if hasattr(position, "created_at"):
++        created_at, post_id = position.created_at, position.post_id
++    elif isinstance(position, dict):
++        created_at, post_id = position["created_at"], position["post_id"]
++    else:
++        created_at, post_id = position
++    raw = f"{int(created_at)}:{int(post_id)}".encode("ascii")
++    return _PREFIX + base64.urlsafe_b64encode(raw).decode("ascii")
+ 
+ 
+ def parse_cursor(cursor: str | None):
+-    """Decode a cursor; ``None`` means the first page."""
++    """Decode a cursor to its sort key; ``None`` means the first page."""
+     if cursor is None or cursor == "":
+-        return 0
++        return None
++    if not isinstance(cursor, str) or not cursor.startswith(_PREFIX):
++        raise ValidationError("invalid cursor")
+     try:
+-        offset = int(str(cursor))
+-    except (TypeError, ValueError):
++        raw = base64.urlsafe_b64decode(cursor[len(_PREFIX):].encode("ascii"))
++        created_s, post_s = raw.decode("ascii").split(":")
++        created_at, post_id = int(created_s), int(post_s)
++    except (ValueError, binascii.Error, UnicodeDecodeError):
+         raise ValidationError("invalid cursor")
+-    if offset < 0:
++    if created_at < 0 or post_id < 0:
+         raise ValidationError("invalid cursor")
+-    return offset
++    return (created_at, post_id)
+ 
+ 
+ def paginate(items: list, cursor: str | None, limit: int):
+-    """Slice one offset page out of a fully materialised list."""
+-    offset = parse_cursor(cursor)
+-    page = items[offset: offset + limit]
+-    next_cursor = None
+-    if offset + limit < len(items):
+-        next_cursor = make_cursor(offset + limit)
++    """Keyset-slice an in-memory list already sorted newest-first."""
++    key = parse_cursor(cursor)
++    if key is not None:
++        items = [item for item in items
++                 if (item.created_at, item.post_id) < key]
++    page = items[:limit]
++    next_cursor = make_cursor(page[-1]) if len(items) > limit and page else None
+     return page, next_cursor
+diff --git a/workspace/feedsvc/ratelimit.py b/workspace/feedsvc/ratelimit.py
+index a87d8a8..8ae8ffe 100644
+--- a/workspace/feedsvc/ratelimit.py
++++ b/workspace/feedsvc/ratelimit.py
+@@ -1,13 +1,14 @@
+-"""Backpressure / rate limiting.
++"""Backpressure: per-client token bucket with graceful shedding.
+ 
+-Baseline behaviour (seeded bottleneck): no admission control at all.  A
+-burst client can drive unbounded concurrent origin work; there is no
+-shedding, so overload degrades every client instead of rejecting excess
+-load early with a retry signal.
++Each client gets a bucket of ``rate_capacity`` tokens refilling at
++``rate_refill_per_sec``.  Excess burst load is rejected immediately with a
++retry-after signal instead of queueing unbounded origin work, while other
++clients keep their own budget.
+ """
+ from __future__ import annotations
+ 
+ import threading
++import time
+ 
+ from feedsvc.errors import RateLimitedError
+ 
+@@ -17,17 +18,33 @@ class RateLimiter:
+         self.config = config
+         self.cache = cache
+         self._lock = threading.Lock()
++        self._buckets: dict[str, tuple[float, float]] = {}
+         self.allowed = 0
+         self.rejected = 0
+ 
+     def allow(self, client_id: str | None) -> bool:
++        if client_id is None:
++            with self._lock:
++                self.allowed += 1
++            return True
++        now = time.monotonic()
++        capacity = float(self.config.rate_capacity)
++        refill = float(self.config.rate_refill_per_sec)
+         with self._lock:
+-            self.allowed += 1
+-        return True
++            tokens, updated = self._buckets.get(client_id, (capacity, now))
++            tokens = min(capacity, tokens + (now - updated) * refill)
++            if tokens >= 1.0:
++                self._buckets[client_id] = (tokens - 1.0, now)
++                self.allowed += 1
++                return True
++            self._buckets[client_id] = (tokens, now)
++            self.rejected += 1
++            return False
+ 
+     def check(self, client_id: str | None) -> None:
+         if not self.allow(client_id):
+-            raise RateLimitedError("rate limited", retry_after=1.0)
++            refill = max(0.001, float(self.config.rate_refill_per_sec))
++            raise RateLimitedError("rate limited", retry_after=1.0 / refill)
+ 
+     def stats(self) -> dict:
+         with self._lock:
+diff --git a/workspace/feedsvc/schema.py b/workspace/feedsvc/schema.py
+index d5c5506..40870d3 100644
+--- a/workspace/feedsvc/schema.py
++++ b/workspace/feedsvc/schema.py
+@@ -73,7 +73,21 @@ TABLE_DDL = [
+ 
+ # Indexes the optimized read path relies on.  The baseline does not create
+ # them; they are named here so migrations and audits share one vocabulary.
+-COMPOSITE_INDEX_DDL: list[str] = []
++COMPOSITE_INDEX_DDL = [
++    "CREATE INDEX IF NOT EXISTS idx_posts_feed_keyset "
++    "ON posts (created_at DESC, id DESC) WHERE NOT deleted",
++    "CREATE INDEX IF NOT EXISTS idx_posts_author_feed "
++    "ON posts (author_id, created_at DESC, id DESC) WHERE NOT deleted",
++    "CREATE INDEX IF NOT EXISTS idx_posts_visibility_feed "
++    "ON posts (visibility, created_at DESC, id DESC) WHERE NOT deleted",
++    "CREATE INDEX IF NOT EXISTS idx_likes_post ON likes (post_id, user_id)",
++    "CREATE INDEX IF NOT EXISTS idx_comments_post_created "
++    "ON comments (post_id, created_at DESC, id DESC)",
++    "CREATE INDEX IF NOT EXISTS idx_follows_followee "
++    "ON follows (followee_id, follower_id)",
++    "CREATE INDEX IF NOT EXISTS idx_blocks_blocked "
++    "ON blocks (blocked_id, blocker_id)",
++]
+ 
+ SEQUENCES_DDL = [
+     "CREATE SEQUENCE IF NOT EXISTS posts_id_seq START WITH 1000000",
+diff --git a/workspace/feedsvc/timeline.py b/workspace/feedsvc/timeline.py
+index 7727a93..d313b47 100644
+--- a/workspace/feedsvc/timeline.py
++++ b/workspace/feedsvc/timeline.py
+@@ -1,35 +1,38 @@
+-"""Timeline assembly.
++"""Timeline assembly: one joined, keyset-paginated query per page.
+ 
+-Baseline read path (seeded bottleneck): load every post, then for each
+-candidate issue separate per-post queries for the author record, the like
+-count, the comment count and the block relation -- the classic N+1 pattern
+--- before slicing an offset page out of the fully materialised list.
++Visibility, block and mute predicates live in the store query (backed by
++composite indexes in PostgreSQL), author handles arrive via the join, and
++pending counter deltas are overlaid from the cache, so a page costs a
++constant small number of queries regardless of corpus or page depth.
+ """
+ from __future__ import annotations
+ 
+-from feedsvc import pagination, visibility
++from feedsvc import pagination
+ from feedsvc.models import FeedItem, Page
+ 
+ 
+ def build_feed(store, config, viewer_id: int, limit: int,
+                cursor: str | None = None, counter_overlay=None) -> Page:
+-    following = store.following_set(viewer_id)
+-    muted = store.muted_set(viewer_id)
+-    candidates = store.list_posts()
+-    items: list[FeedItem] = []
+-    for post in candidates:
+-        author = store.get_user(post.author_id)
+-        like_count = store.count_likes(post.id)
+-        comment_count = store.count_comments(post.id)
+-        blocked_pair = store.is_blocked_pair(viewer_id, post.author_id)
+-        if blocked_pair and post.author_id != viewer_id:
+-            continue
+-        blocked = {post.author_id} if blocked_pair else set()
+-        if not visibility.feed_eligible(viewer_id, post, following, blocked,
+-                                        set(), muted):
+-            continue
+-        handle = author.handle if author else f"user{post.author_id:04d}"
+-        items.append(FeedItem.from_post(post, handle, like_count,
+-                                        comment_count))
+-    page_items, next_cursor = pagination.paginate(items, cursor, limit)
+-    return Page(items=page_items, next_cursor=next_cursor)
++    cursor_key = pagination.parse_cursor(cursor)
++    rows = store.fetch_feed_rows(viewer_id, cursor_key, limit + 1)
++    has_more = len(rows) > limit
++    rows = rows[:limit]
++    overlay = {}
++    if counter_overlay is not None and rows:
++        overlay = counter_overlay([row["post_id"] for row in rows])
++    items = []
++    for row in rows:
++        delta = overlay.get(row["post_id"], {})
++        items.append(FeedItem(
++            post_id=row["post_id"],
++            author_id=row["author_id"],
++            author_handle=row["author_handle"],
++            text=row["text"],
++            visibility=row["visibility"],
++            created_at=row["created_at"],
++            like_count=row["like_count"] + delta.get("likes", 0),
++            comment_count=row["comment_count"] + delta.get("comments", 0),
++            version=row["version"],
++        ))
++    next_cursor = pagination.make_cursor(items[-1]) if has_more and items else None
++    return Page(items=items, next_cursor=next_cursor)

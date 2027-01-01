@@ -1,0 +1,327 @@
+{
+  "total": 40,
+  "killed": 40,
+  "kill_rate": 1.0,
+  "mutations": [
+    {
+      "id": "M01",
+      "description": "drop id from composite feed indexes",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestStackShape.test_composite_feed_index_declared"
+      ]
+    },
+    {
+      "id": "M02",
+      "description": "ignore cursor (revert to first-page/offset behaviour)",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestReadPath.test_cursor_stable_under_concurrent_inserts"
+      ]
+    },
+    {
+      "id": "M03",
+      "description": "cursor encodes wrong post id (off by one)",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestReadPath.test_full_cursor_walk_no_duplicates_no_gaps"
+      ]
+    },
+    {
+      "id": "M04",
+      "description": "fetch exactly limit rows (lose has-more signal)",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestReadPath.test_full_cursor_walk_no_duplicates_no_gaps"
+      ]
+    },
+    {
+      "id": "M05",
+      "description": "drop pending counter overlay in timeline",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_new_post_and_like_are_fresh_in_feed"
+      ]
+    },
+    {
+      "id": "M06",
+      "description": "feed sort ascending instead of descending",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestSeedAndBasics.test_feed_sorted_and_shaped"
+      ]
+    },
+    {
+      "id": "M07",
+      "description": "private posts leak into feed query",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestSeedAndBasics.test_visibility_rules_in_feed"
+      ]
+    },
+    {
+      "id": "M08",
+      "description": "followers visibility check removed in feed query",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestSeedAndBasics.test_visibility_rules_in_feed"
+      ]
+    },
+    {
+      "id": "M09",
+      "description": "block check removed in feed query",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_block_after_cache_revokes_access"
+      ]
+    },
+    {
+      "id": "M10",
+      "description": "mute check removed in feed query",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestSeedAndBasics.test_muted_author_hidden_from_feed"
+      ]
+    },
+    {
+      "id": "M11",
+      "description": "post cache key omits viewer dimension",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_post_cache_does_not_leak_across_visibility"
+      ]
+    },
+    {
+      "id": "M12",
+      "description": "feed cache key omits viewer dimension",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_feed_cache_is_viewer_scoped"
+      ]
+    },
+    {
+      "id": "M13",
+      "description": "feed cache key omits cursor dimension",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestReadPath.test_full_cursor_walk_no_duplicates_no_gaps"
+      ]
+    },
+    {
+      "id": "M14",
+      "description": "TTL jitter removed",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_ttl_is_jittered"
+      ]
+    },
+    {
+      "id": "M15",
+      "description": "TTL inflated tenfold",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_ttl_is_jittered"
+      ]
+    },
+    {
+      "id": "M16",
+      "description": "singleflight coalescing removed",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_hot_post_stampede_coalesced"
+      ]
+    },
+    {
+      "id": "M17",
+      "description": "post invalidation becomes no-op",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_edit_and_delete_are_fresh_after_cache"
+      ]
+    },
+    {
+      "id": "M18",
+      "description": "feed version bump becomes no-op",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_new_post_and_like_are_fresh_in_feed"
+      ]
+    },
+    {
+      "id": "M19",
+      "description": "post generation bump becomes no-op",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_block_after_cache_revokes_access"
+      ]
+    },
+    {
+      "id": "M20",
+      "description": "counter event deduplication removed",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCounters.test_duplicate_comment_event_reconciles"
+      ]
+    },
+    {
+      "id": "M21",
+      "description": "counter flush skips reconciliation write",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCounters.test_duplicate_like_event_reconciles"
+      ]
+    },
+    {
+      "id": "M22",
+      "description": "pending counter overlay dropped",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCounters.test_pending_count_visible_before_flush"
+      ]
+    },
+    {
+      "id": "M23",
+      "description": "likes write hot row synchronously again",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCounters.test_like_burst_avoids_hot_row_writes"
+      ]
+    },
+    {
+      "id": "M24",
+      "description": "flush leaves pending deltas behind (not idempotent)",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCounters.test_duplicate_like_event_reconciles"
+      ]
+    },
+    {
+      "id": "M25",
+      "description": "comment delta buffered as zero",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCounters.test_duplicate_comment_event_reconciles"
+      ]
+    },
+    {
+      "id": "M26",
+      "description": "like detail deduplication removed",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCounters.test_same_user_double_like_counts_once"
+      ]
+    },
+    {
+      "id": "M27",
+      "description": "leaderboard recomputes on every read",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestLeaderboardAndBackpressure.test_leaderboard_read_is_incremental"
+      ]
+    },
+    {
+      "id": "M28",
+      "description": "leaderboard ignores like events",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestLeaderboardAndBackpressure.test_leaderboard_tracks_new_engagement"
+      ]
+    },
+    {
+      "id": "M29",
+      "description": "leaderboard comment weight zeroed",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestLeaderboardAndBackpressure.test_leaderboard_tracks_new_engagement"
+      ]
+    },
+    {
+      "id": "M30",
+      "description": "leaderboard order reversed",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestLeaderboardAndBackpressure.test_leaderboard_read_is_incremental"
+      ]
+    },
+    {
+      "id": "M31",
+      "description": "rate limiter admits everything",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestLeaderboardAndBackpressure.test_burst_is_shed_with_retry_signal"
+      ]
+    },
+    {
+      "id": "M32",
+      "description": "rate limiter capacity inflated",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestLeaderboardAndBackpressure.test_burst_is_shed_with_retry_signal"
+      ]
+    },
+    {
+      "id": "M33",
+      "description": "retry-after signal zeroed",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestLeaderboardAndBackpressure.test_burst_is_shed_with_retry_signal"
+      ]
+    },
+    {
+      "id": "M34",
+      "description": "profiler reports zero queries",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestProfilerCapacityLoad.test_profiler_records_real_work"
+      ]
+    },
+    {
+      "id": "M35",
+      "description": "capacity model inverts cache hit rate",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestProfilerCapacityLoad.test_capacity_model_arithmetic"
+      ]
+    },
+    {
+      "id": "M36",
+      "description": "seed generator loses determinism",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestSeedAndBasics.test_seed_is_deterministic"
+      ]
+    },
+    {
+      "id": "M37",
+      "description": "N+1 author queries reintroduced in timeline",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestReadPath.test_feed_query_count_bounded"
+      ]
+    },
+    {
+      "id": "M38",
+      "description": "cursor validation removed",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestSeedAndBasics.test_invalid_cursor_rejected"
+      ]
+    },
+    {
+      "id": "M39",
+      "description": "can_view allows private posts",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_post_cache_does_not_leak_across_visibility"
+      ]
+    },
+    {
+      "id": "M40",
+      "description": "can_view ignores blocks",
+      "killed": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_block_after_cache_revokes_access"
+      ]
+    }
+  ]
+}

@@ -25,6 +25,7 @@ class StoreStats:
         self.full_scan_count = 0
         self.hot_row_updates = 0
         self.origin_loads = 0
+        self.rows_returned = 0
         self._lock = threading.Lock()
 
     def bump_query(self, n: int = 1) -> None:
@@ -49,6 +50,7 @@ class StoreStats:
             self.full_scan_count = 0
             self.hot_row_updates = 0
             self.origin_loads = 0
+            self.rows_returned = 0
 
     def to_dict(self) -> dict:
         return {
@@ -56,6 +58,7 @@ class StoreStats:
             "full_scan_count": self.full_scan_count,
             "hot_row_updates": self.hot_row_updates,
             "origin_loads": self.origin_loads,
+            "rows_returned": self.rows_returned,
         }
 
 
@@ -226,6 +229,7 @@ class MemoryStore:
             posts = [copy.deepcopy(p) for p in self.posts.values()
                      if not p.deleted]
         posts.sort(key=lambda p: (p.created_at, p.id), reverse=True)
+        self.stats.rows_returned += len(posts)
         return posts
 
     def update_post_text(self, post_id: int, text: str) -> Post | None:

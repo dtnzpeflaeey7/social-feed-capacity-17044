@@ -130,6 +130,8 @@ class TestReadPath(unittest.TestCase):
         self.assertLessEqual(page.query_count, 10,
                              f"N+1 suspected: {page.query_count} queries")
         self.assertEqual(service.store.stats.full_scan_count, 0)
+        self.assertLessEqual(service.store.stats.rows_returned, 25,
+                             "feed materialised unbounded rows")
 
     def test_cursor_stable_under_concurrent_inserts(self):
         service = make_manual()
@@ -207,6 +209,11 @@ class TestCache(unittest.TestCase):
         self.assertEqual(service.get_post(1, post_id)["post_id"], post_id)
         with self.assertRaises(NotFoundError):
             service.get_post(3, post_id)
+        private_id = add_posts(service, author=2, count=1,
+                               visibility="private",
+                               start=1_800_000_100_000_000)[0]
+        with self.assertRaises(NotFoundError):
+            service.get_post(1, private_id)
 
     def test_feed_cache_is_viewer_scoped(self):
         service = make_manual()
@@ -266,10 +273,23 @@ class TestCounters(unittest.TestCase):
         self.assertEqual(report["stored_like_count"], 1)
         self.assertEqual(service.get_post(1, post_id)["like_count"], 1)
 
+    def test_same_user_double_like_counts_once(self):
+        service = make_manual()
+        post_id = add_posts(service, count=1)[0]
+        service.like_post(3, post_id, event_id="dbl-1")
+        service.like_post(3, post_id, event_id="dbl-2")
+        self.assertEqual(service.get_post(1, post_id)["like_count"], 1)
+        service.flush_counters()
+        report = service.counters.reconcile(post_id)
+        self.assertEqual(report["detail_like_count"], 1)
+        self.assertEqual(report["stored_like_count"], 1)
+        self.assertEqual(service.get_post(1, post_id)["like_count"], 1)
+
     def test_duplicate_comment_event_reconciles(self):
         service = make_manual()
         post_id = add_posts(service, count=1)[0]
         service.comment_post(3, post_id, "hello", event_id="cmt-evt-1")
+        self.assertEqual(service.get_post(1, post_id)["comment_count"], 1)
         service.comment_post(3, post_id, "hello", event_id="cmt-evt-1")
         service.flush_counters()
         report = service.counters.reconcile(post_id)
@@ -353,6 +373,7 @@ class TestLeaderboardAndBackpressure(unittest.TestCase):
         top = service.leaderboard(limit=3)[0]
         self.assertEqual(top["post_id"], ids[1])
         self.assertEqual(top["like_count"], 20)
+        self.assertEqual(top["score"], 22)
 
     def test_burst_is_shed_with_retry_signal(self):
         service = make_manual(rate_capacity=5, rate_refill_per_sec=0.1,

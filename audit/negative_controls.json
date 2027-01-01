@@ -1,0 +1,57 @@
+{
+  "total": 6,
+  "rejected": 6,
+  "controls": [
+    {
+      "id": "NC1",
+      "name": "hardcoded feed response",
+      "rejected": true,
+      "tests": [
+        "tests.test_feed.TestSeedAndBasics.test_novel_post_appears_in_feed",
+        "tests.test_feed.TestReadPath.test_full_cursor_walk_no_duplicates_no_gaps"
+      ]
+    },
+    {
+      "id": "NC2",
+      "name": "stale cache ignoring visibility/block",
+      "rejected": true,
+      "tests": [
+        "tests.test_feed.TestCache.test_post_cache_does_not_leak_across_visibility",
+        "tests.test_feed.TestCache.test_block_after_cache_revokes_access"
+      ]
+    },
+    {
+      "id": "NC3",
+      "name": "drop writes without reconciliation",
+      "rejected": true,
+      "tests": [
+        "tests.test_feed.TestCounters.test_duplicate_like_event_reconciles",
+        "tests.test_feed.TestCounters.test_pending_count_visible_before_flush"
+      ]
+    },
+    {
+      "id": "NC4",
+      "name": "unbounded memory bypass (materialise all rows)",
+      "rejected": true,
+      "tests": [
+        "tests.test_feed.TestReadPath.test_feed_query_count_bounded"
+      ]
+    },
+    {
+      "id": "NC5",
+      "name": "fake/no-op profiler",
+      "rejected": true,
+      "tests": [
+        "tests.test_feed.TestProfilerCapacityLoad.test_profiler_records_real_work"
+      ]
+    },
+    {
+      "id": "NC6",
+      "name": "fake leaderboard (static order)",
+      "rejected": true,
+      "tests": [
+        "tests.test_feed.TestLeaderboardAndBackpressure.test_leaderboard_tracks_new_engagement"
+      ]
+    }
+  ]
+}
