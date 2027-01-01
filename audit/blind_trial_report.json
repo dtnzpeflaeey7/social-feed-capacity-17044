@@ -1,0 +1,42 @@
+{
+  "task_pid": 17044,
+  "trial_type": "physically_isolated_cleanroom_blind_trial",
+  "inputs_provided_only": [
+    "instruction.md (task + constraints only)",
+    "workspace/feedsvc/",
+    "Dockerfile",
+    "docker-compose.yml",
+    "requirements.txt"
+  ],
+  "withheld_from_solver": [
+    "tests/",
+    "solution/",
+    "audit/",
+    "checkpoints/",
+    "milestones/"
+  ],
+  "offline_unittest": "37/37 passed (0 skipped, 0.988s)",
+  "live_docker_compose": {
+    "stack": [
+      "postgres:16.4-alpine",
+      "redis:7.2-alpine",
+      "python:3.12.7-slim-bookworm (internal: true)"
+    ],
+    "env": {
+      "REQUIRE_LIVE_INFRA": "1"
+    },
+    "result": "37/37 passed (0 skipped, 6.642s)"
+  },
+  "diff_summary": {
+    "lines": 2428,
+    "bytes": 102694
+  },
+  "telemetry": {
+    "steps": 19,
+    "input_tokens": 185870,
+    "output_tokens": 133432,
+    "started_at_utc": "2027-01-01T05:21:26Z",
+    "completed_at_utc": "2027-01-01T05:34:43Z"
+  },
+  "conclusion": "Task specification and starter workspace are unambiguous and independently solvable against live PostgreSQL + Redis without access to reference solutions or verifier tests."
+}
