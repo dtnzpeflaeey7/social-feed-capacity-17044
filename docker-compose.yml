@@ -1,0 +1,56 @@
+services:
+  db:
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_DB: feed
+      POSTGRES_USER: feed
+      POSTGRES_PASSWORD: feed-local-only
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U feed -d feed"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - internal
+
+  cache:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - internal
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://feed:feed-local-only@db:5432/feed
+      REDIS_URL: redis://cache:6379/0
+      FEED_HOST: 0.0.0.0
+      FEED_PORT: "8080"
+    expose:
+      - "8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks:
+      - internal
+
+networks:
+  internal:
+    internal: true
+
+volumes:
+  dbdata:
